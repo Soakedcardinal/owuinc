@@ -8,9 +8,9 @@
 1. Only run programs and manage packages inside `.venv`.
 2. Read and follow `CONTRIBUTING.md`
 3. `owuinc/owuinc.py` and `startup_context_injector.py` must be single-file artifacts (no shared modules).
-4. tool responses must be `{"result": "True", ...}` or `{"result": "False", "details": ...}`.
-5. tool methods must be `async`
-6. Be terse.
+4. Tool responses must be `{"result": "True", ...}` or `{"result": "False", "details": ...}`.
+5. Tool methods must be `async`
+6. Run tests (`pytest tests/`) and bump the version (`pyproject.toml` + the `version:` header in `owuinc/owuinc.py` and `startup_context_injector.py`; egg-info is ignored, but refresh its `Version:` line so `test_version_sync` passes) as you go.
 
 # STRUCTURE
 

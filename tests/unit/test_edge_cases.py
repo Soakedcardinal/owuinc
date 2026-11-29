@@ -336,3 +336,77 @@ class TestCheckRedosRisk:
         from owuinc.owuinc import _check_redos_risk
 
         _check_redos_risk(r"\w+")
+
+
+# ============================================================
+# ls(detail=True): PROPFIND self-entry is dropped
+# ============================================================
+class TestLsDetailSelfEntry:
+    """list_with_infos returns full hrefs and keeps the collection itself;
+    the detail listing must not show the sandbox dir as a phantom child."""
+
+    class _LsClient:
+        def __init__(self, items):
+            self.items = items
+
+        async def list_with_infos(self, path):
+            return self.items
+
+        async def close(self):
+            pass
+
+    @staticmethod
+    def _item(rel, is_dir):
+        kind = "dir" if is_dir else "file"
+        suffix = "/" if is_dir else ""
+        return {
+            "path": f"/remote.php/dav/files/testuser/{rel}{suffix}",
+            "isdir": str(is_dir),
+            "name": rel.rstrip("/").split("/")[-1],
+            "size": "0",
+            "modified": "2026-10-29T04:32:51+00:00",
+            "created": "n/a",
+            "content_type": kind,
+        }
+
+    def _tools(self, items):
+        from owuinc.owuinc import Tools
+
+        client = TestLsDetailSelfEntry._LsClient(items)
+
+        class _StubbedTools(Tools):
+            def _webdav_client(self):
+                return client
+
+            async def _ensure_sandbox(self, client):
+                pass
+
+        t = _StubbedTools()
+        t.valves.WEBDAV_USERNAME = "testuser"
+        t.valves.SANDBOX_DIR = "owuinc"
+        return t
+
+    @pytest.mark.asyncio
+    async def test_detail_ls_hides_sandbox_dir_itself(self):
+        t = self._tools(
+            [
+                self._item("owuinc", True),  # the PROPFIND self-entry
+                self._item("owuinc/IDENTITY.md", False),
+            ]
+        )
+        res = await t.ls(detail=True, __user__={})
+        assert len(res["data"]) == 1
+        assert "IDENTITY.md" in res["data"][0]
+        assert "owuinc/" not in res["data"][0]
+
+    @pytest.mark.asyncio
+    async def test_detail_ls_subdir_self_entry_hidden(self):
+        t = self._tools(
+            [
+                self._item("owuinc/docs", True),
+                self._item("owuinc/docs/a.md", False),
+            ]
+        )
+        res = await t.ls("docs", detail=True, __user__={})
+        assert len(res["data"]) == 1
+        assert "a.md" in res["data"][0]

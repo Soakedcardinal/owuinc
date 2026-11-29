@@ -7,3 +7,4 @@ owuinc.egg-info
 uv.lock
 .coverage
 htmlcov
+docs/RELEASE.md
