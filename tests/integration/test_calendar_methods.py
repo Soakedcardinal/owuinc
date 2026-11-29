@@ -899,7 +899,8 @@ class TestTaskEventUsability:
         assert mine, "task should appear in tasks()"
         assert mine[0]["due"].startswith("2026-10-01")
         assert "status" in mine[0]
-        assert "percent-complete" in mine[0]
+        # null fields are omitted from tasks() output entirely
+        assert "percent-complete" not in mine[0]
 
     @pytest.mark.asyncio
     async def test_add_task_start_and_priority_clamped(

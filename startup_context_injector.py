@@ -4,7 +4,7 @@ author: Soakedcardinal
 git_url: https://github.com/soakedcardinal/owuinc
 description: Injects files from nextcloud as system instructions on every request.
 requirements: aiowebdav2>=0.6.2,aiohttp>=3.13,tiktoken>=0.13,tzdata>=2026.4,pydantic>=2
-version: 4.0.2
+version: 4.2.0
 license: MIT
 """
 
@@ -47,11 +47,13 @@ def _token_count(text: str) -> int:
     return len(_tokenizer.encode(text))
 
 
-# The marker pair names the injected block so a re-run replaces it instead
-# of stacking. The token makes it effectively impossible for an operator's
-# system prompt to contain the pair by accident; the legacy pair (pre-token)
-# is still recognized so blocks left behind by an earlier version are
-# replaced instead of stacked when the injector is upgraded.
+# The injected context travels as its own system message — never merged
+# into the operator's prompt — so no wrapper comment is emitted into the
+# prompt text at all. A previous injection from an earlier provider call of
+# the same turn is found structurally: our messages always open with the
+# <file path="..."> wrapper, which no operator prompt
+# does. The marker regexes below remain only to strip blocks an older
+# (marker-wrapping) version merged into the operator prompt.
 _CTX_TOKEN = "7f3c9ab2d41e"
 _CTX_BEGIN = f"<!-- owuinc:context:begin:{_CTX_TOKEN} -->"
 _CTX_END = f"<!-- owuinc:context:end:{_CTX_TOKEN} -->"
@@ -67,6 +69,11 @@ _CTX_BLOCK_RE = re.compile(
     + re.escape(_CTX_END_LEGACY),
     re.DOTALL,
 )
+
+# <current_time> and <session_start> kept only so in-flight bodies from
+# older versions (the time line, the older name) are still recognized
+# across a hot reload.
+_INJECTED_LEAD_RE = re.compile(r'^(?:<file path="|<current_time>|<session_start>)')
 
 
 def _is_turn_start(messages: list) -> bool:
@@ -242,6 +249,40 @@ def validate_path(path, valves):
 
 
 class Filter:
+    def _merge_user_valves(self, admin, user, user_valves_cls):
+        """Overlay per-user valves onto the admin-configured instance valves.
+
+        A user valve wins only when it differs from the UserValves schema
+        default: a user who has configured nothing keeps every admin-set
+        value. Fields that exist only on Valves (the connection layer and
+        policy valves) are never overridable: keys outside the UserValves
+        schema are ignored, even in a forged __user__ dict. The merged
+        valves are returned as a new instance; `admin` is never mutated.
+        """
+        if user is None:
+            return admin
+        data = user.model_dump() if isinstance(user, BaseModel) else dict(user)
+        overrides = {
+            key: data[key]
+            for key, field in user_valves_cls.model_fields.items()
+            if key in type(admin).model_fields
+            and key in data
+            and data[key] != field.default
+        }
+        if not overrides:
+            logger.warning(
+                "injector merge: 0 overrides (user keys=%s)", sorted(data.keys())
+            )
+            return admin
+        merged = admin.model_dump()
+        merged.update(overrides)
+        logger.warning(
+            "injector merge: overrides=%s webdav_user_len=%d",
+            sorted(overrides.keys()),
+            len(merged.get("WEBDAV_USERNAME") or ""),
+        )
+        return type(admin)(**merged)
+
     """OWUI Filter that auto-injects system files as context before every LLM request.
 
     Prepends all as system messages in the chat body.
@@ -251,76 +292,142 @@ class Filter:
 
     class Valves(BaseModel):
         NEXTCLOUD_BASE_URL: str = Field("", description="Nextcloud server address")
-        WEBDAV_USERNAME: str = Field("")
-        NEXTCLOUD_USERNAME: str = Field("")
+        WEBDAV_USERNAME: str = Field(
+            "",
+            description=("Username from your WebDAV URL (Files app > Files settings)"),
+        )
+        NEXTCLOUD_USERNAME: str = Field(
+            "",
+            description="Your Nextcloud username",
+        )
         NEXTCLOUD_APP_PASSWORD: str = Field(
             "",
+            description="App password from Personal Settings > Security",
             json_schema_extra={"secret": True, "input": {"type": "password"}},
         )
         SANDBOX_DIR: str = Field(
-            default="owuinc",
+            default=".",
             description=(
-                "Directory containing system files on Nextcloud. Leading / will be stripped. Must match owuinc tool's SANDBOX_DIR. Use '.' for the Nextcloud root: the valve UI cannot save a blank value."
+                "Folder the injected files live in. Must match the owuinc tool's "
+                "SANDBOX_DIR."
             ),
         )
         FILE_BLACKLIST: str = Field(
             default="",
             description=(
-                "Comma-separated sandbox-relative paths that must never be read or injected. Must match the owuinc tool's FILE_BLACKLIST."
+                "Sandbox-relative paths never read or injected. Must match the "
+                "owuinc tool's FILE_BLACKLIST."
             ),
         )
         priority: int = Field(
             default=0,
-            description="Filter ordering against other OWUI filters (deterministic).",
+            description="Ordering against other filters.",
         )
         FILES_TO_INJECT: str = Field(
-            default="AGENTS.md,SOUL.md,IDENTITY.md,TOOLS.md,STYLE.md,USER.md,MEMORY.md",
+            default="AGENTS.md",
             description=(
-                "Comma-separated list of files to inject (in order). Missing files are skipped. Daily logs are inserted after MEMORY.md per the INJECT_* switches below (appended if MEMORY.md is absent)."
+                "Files to inject, in order, comma-separated. Missing files are "
+                "skipped. Daily logs go after MEMORY.md per the INJECT_* "
+                "switches."
             ),
         )
         INJECT_TODAY: bool = Field(
-            True,
-            description="Inject today's daily log (memory/<today>.md).",
+            False,
+            description="Inject the daily log from memory/<today>.md",
         )
         INJECT_YESTERDAY: bool = Field(
             False,
-            description="Inject yesterday's daily log (memory/<yesterday>.md).",
+            description="Inject the daily log from memory/<yesterday>.md",
         )
         INJECT_2_DAYS_AGO: bool = Field(
             False,
-            description="Inject the daily log from 2 days ago.",
+            description="Inject the daily log from 2 days ago",
         )
         INJECT_3_DAYS_AGO: bool = Field(
             False,
-            description="Inject the daily log from 3 days ago.",
+            description="Inject the daily log from 3 days ago",
         )
         TIMEZONE: str = Field(
             default="",
             description=(
-                'IANA timezone that decides what "today" means for the daily logs '
-                'and the injected time line, e.g. "America/Los_Angeles". '
-                "Takes precedence over the per-user timezone OpenWebUI reports. Leave "
-                "empty to use that, and if neither resolves, the container's own clock "
-                "decides — which names the wrong log file for any user behind UTC "
-                "during their evening, silently, because a missing file is skipped."
-            ),
-        )
-        INJECT_TIME: bool = Field(
-            True,
-            description=(
-                "Inject the current time as the last line of the injected context, so "
-                "the model knows the date and time without calling get_current_time. "
-                "Recomputed on every provider call, which is why it goes last: any line "
-                "placed ahead of the files invalidates the engine's prefix cache for the "
-                "whole injected set. The tool remains available for live time."
+                'Timezone deciding what "today" means for daily logs, e.g. '
+                '"America/New_York". Empty = the user profile timezone.'
             ),
         )
         REQUEST_TIMEOUT: int = Field(
             default=10,
             ge=1,
             le=120,
-            description="WebDAV request timeout in seconds (1-120)",
+            description="WebDAV timeout in seconds (1-120)",
+        )
+
+    class UserValves(BaseModel):
+        """Per-user valve overrides.
+
+        Set per user in OpenWebUI's user-valve UI; a value here overrides
+        the instance (admin) valve whenever it differs from the default.
+        One shared injector can therefore serve every Nextcloud account:
+        each user configures their own credentials, sandbox and file list.
+        Fields left at their default fall through to the instance valves.
+
+        Deliberately not derived from Valves: NEXTCLOUD_BASE_URL,
+        REQUEST_TIMEOUT and priority exist only there, so
+        OpenWebUI never offers them to users and stored per-user values for
+        them are dropped. Defaults here must mirror the Valves defaults
+        (guarded by test_user_valves_schema_subset).
+        """
+
+        WEBDAV_USERNAME: str = Field(
+            "",
+            description=("Username from your WebDAV URL (Files app > Files settings)"),
+        )
+        NEXTCLOUD_USERNAME: str = Field("", description="Your Nextcloud username")
+        NEXTCLOUD_APP_PASSWORD: str = Field(
+            "",
+            description="Your owuinc app password (Personal Settings > Security)",
+            json_schema_extra={"secret": True, "input": {"type": "password"}},
+        )
+        SANDBOX_DIR: str = Field(
+            default=".",
+            description=(
+                "Folder the injected files live in. Must match the owuinc tool's "
+                "SANDBOX_DIR."
+            ),
+        )
+        FILE_BLACKLIST: str = Field(
+            default="",
+            description="Sandbox-relative paths never read or injected.",
+        )
+        FILES_TO_INJECT: str = Field(
+            default="AGENTS.md",
+            description=(
+                "Files to inject, in order, comma-separated. Missing files are "
+                "skipped. Daily logs go after MEMORY.md per the INJECT_* "
+                "switches."
+            ),
+        )
+        INJECT_TODAY: bool = Field(
+            False,
+            description="Inject the daily log from memory/<today>.md",
+        )
+        INJECT_YESTERDAY: bool = Field(
+            False,
+            description="Inject the daily log from memory/<yesterday>.md",
+        )
+        INJECT_2_DAYS_AGO: bool = Field(
+            False,
+            description="Inject the daily log from 2 days ago",
+        )
+        INJECT_3_DAYS_AGO: bool = Field(
+            False,
+            description="Inject the daily log from 3 days ago",
+        )
+        TIMEZONE: str = Field(
+            default="",
+            description=(
+                'Timezone deciding what "today" means for daily logs, e.g. '
+                '"America/New_York". Empty = the user profile timezone.'
+            ),
         )
 
     def __init__(self):
@@ -427,9 +534,13 @@ class Filter:
 
         Daily logs are inserted after MEMORY.md (or appended when absent).
         """
-        files_to_inject = [
-            f.strip() for f in self.valves.FILES_TO_INJECT.split(",") if f.strip()
-        ]
+        # An empty FILES_TO_INJECT (e.g. the valve form saved an untouched
+        # field as "") means misconfiguration, not "inject nothing" — fall
+        # back to the schema default list.
+        raw = self.valves.FILES_TO_INJECT.strip()
+        if not raw:
+            raw = type(self.valves).model_fields["FILES_TO_INJECT"].default
+        files_to_inject = [f.strip() for f in raw.split(",") if f.strip()]
         sandbox_prefix = validate_path("", self.valves)
         user_tz = self._user_tz(user)
 
@@ -478,6 +589,11 @@ class Filter:
     ) -> tuple[list[str], list[dict]]:
         base = self.valves.NEXTCLOUD_BASE_URL.rstrip("/")
         wd_user = self.valves.WEBDAV_USERNAME.strip()
+        if not base:
+            raise ValueError(
+                "NEXTCLOUD_BASE_URL is empty: set your Nextcloud server "
+                "address in the injector admin valves"
+            )
         nc_url = f"{base}/remote.php/dav/files/{wd_user}/"
 
         client = WebDAVClient(
@@ -491,17 +607,23 @@ class Filter:
 
         try:
             file_paths = self._plan_file_paths(user)
-            user_tz = self._user_tz(user)
 
             # Download all content.
-            content_map = dict(
-                zip(
-                    (filename for filename, _ in file_paths),
-                    await asyncio.gather(
-                        *(self._download_file(client, wpath) for _, wpath in file_paths)
-                    ),
-                )
+            # return_exceptions: one unreachable file (or a broken base URL) must
+            # degrade to "skip it and inject what's available", not kill the
+            # whole injection. Failures are mapped to None and logged.
+            results = await asyncio.gather(
+                *(self._download_file(client, wpath) for _, wpath in file_paths),
+                return_exceptions=True,
             )
+            content_map = {}
+            for filename, result in zip((f for f, _ in file_paths), results):
+                if isinstance(result, BaseException):
+                    logger.warning(
+                        "skipping %r: download failed: %s", filename, repr(result)
+                    )
+                    result = None
+                content_map[filename] = result
 
             contexts: List[str] = []
             injected_info: list[dict] = []
@@ -510,45 +632,49 @@ class Filter:
                 content = content_map.get(filename)
                 _try_inject(contexts, injected_info, filename, content, count_tokens)
 
-            # Emitted last, deliberately. Every byte ahead of this line is stable for
-            # as long as the files are, so the engine's prefix cache (sglang radix,
-            # vLLM APC) keeps hitting across every turn of the day. Ahead of the
-            # files, this one line changes every minute and re-prefilled the entire
-            # injected set on every provider call.
-            if self.valves.INJECT_TIME:
-                session_start = (
-                    datetime.now(user_tz).astimezone().isoformat(timespec="minutes")
-                )
-                time_ctx = "<session_start>\n" f"{session_start}\n" "</session_start>"
-                contexts.append(time_ctx)
-                injected_info.append(
-                    {
-                        "name": "session_start",
-                        "tokens": _token_count(time_ctx) if count_tokens else 0,
-                    }
-                )
-
             return contexts, injected_info
         finally:
             await client.close()
 
-    def _merge_system(self, existing: str, injected: str) -> str:
-        """Merge injected context into an existing system prompt.
+    def _strip_injected(self, messages: list) -> None:
+        """Drop context injected by earlier provider calls of this turn.
 
-        Never discards the operator's system prompt, and is idempotent: a block
-        left by a previous call is replaced rather than stacked, since `request`
-        runs once per provider call (several times in a tool-calling turn).
-
-        The block always goes last. The operator's prompt is static per model, so
-        putting it first keeps it inside the cached prefix; appending it instead
-        would put a stable line behind the volatile tail and defeat the ordering
-        inside the block.
+        `request` runs once per provider call in a tool-calling turn and the
+        body's message list is shared across those calls, so the previous
+        injection is removed before a fresh one is inserted. An injected
+        message is recognized structurally: it is a system message opening
+        with the <file path="..."> wrapper. Blocks left
+        inside the operator prompt by an older marker-wrapping version are
+        stripped too; an operator prompt is never mistaken for one because
+        none of ours starts with those wrappers (nor contains the legacy
+        markers).
         """
-        block = f"{_CTX_BEGIN}\n{injected}\n{_CTX_END}"
-        existing = _CTX_BLOCK_RE.sub("", existing or "").strip()
-        if not existing:
-            return block
-        return f"{existing}\n\n{block}"
+        kept = []
+        for m in messages:
+            if m.get("role") != "system":
+                kept.append(m)
+                continue
+            content = _CTX_BLOCK_RE.sub("", m.get("content") or "").strip()
+            if not content or _INJECTED_LEAD_RE.match(content):
+                continue
+            if content != (m.get("content") or "").strip():
+                m = dict(m, content=content)
+            kept.append(m)
+        messages[:] = kept
+
+    def _place_injected(self, messages: list, content: str) -> None:
+        """Insert the injected context as its own system message.
+
+        Right after the operator's prompt, never merged into it: the prompt
+        is static per model, so keeping it first and untouched preserves the
+        cached prefix; appending the volatile context into it instead would
+        rewrite the prompt every call.
+        """
+        message = {"role": "system", "content": content}
+        if messages and messages[0].get("role") == "system":
+            messages.insert(1, message)
+        else:
+            messages.insert(0, message)
 
     async def request(
         self, body: dict, __user__: dict = {}, __event_emitter__=None
@@ -557,6 +683,14 @@ class Filter:
         # hook too and don't need the memory context — skip the fetch entirely.
         if (body.get("metadata") or {}).get("task"):
             return body
+
+        # Per-request reassignment, matching how OpenWebUI re-derives filter
+        # valves from the DB per call: user valve overrides must be visible
+        # to _build_context and the WebDAV client factory, which read
+        # self.valves directly.
+        self.valves = self._merge_user_valves(
+            self.valves, __user__.get("valves"), type(self).UserValves
+        )
 
         try:
             messages = body.setdefault("messages", [])
@@ -571,6 +705,12 @@ class Filter:
                 __user__, count_tokens=emit is not None
             )
             if not contexts:
+                if emit is not None:
+                    await self._emit_status(
+                        emit,
+                        "Context injection: no files available (check valves/Nextcloud)",
+                        True,
+                    )
                 return body
 
             content = "\n\n".join(contexts)
@@ -593,18 +733,23 @@ class Filter:
                 True,
             )
 
-            if messages and messages[0].get("role") == "system":
-                messages[0]["content"] = self._merge_system(
-                    messages[0].get("content") or "", content
-                )
-            else:
-                messages.insert(
-                    0, {"role": "system", "content": self._merge_system("", content)}
-                )
+            self._strip_injected(messages)
+            self._place_injected(messages, content)
 
             return body
 
+        except ValueError as e:
+            # Actionable config errors (e.g. empty NEXTCLOUD_BASE_URL) say why,
+            # not just "error". No placeholder message is injected.
+            if _is_turn_start(body.get("messages") or []):
+                await self._emit_status(
+                    __event_emitter__,
+                    f"Context injection failed: {e}",
+                    done=True,
+                )
+            return body
         except Exception:
+            logger.exception("Context injection failed")
             if _is_turn_start(body.get("messages") or []):
                 await self._emit_status(
                     __event_emitter__,

@@ -234,44 +234,123 @@ class TestRequestTimeoutValveDefaults:
             assert f.valves.REQUEST_TIMEOUT == val
 
 
-class TestMergeSystem:
-    """Test _merge_system: never discards the existing prompt, idempotent."""
+def _injected(content="old body"):
+    """A system message shaped exactly like a real injection."""
+    return {
+        "role": "system",
+        "content": f'<file path="notes.md">\n{content}\n</file>',
+    }
 
-    def test_no_existing_prompt(self):
-        f = startup_context_injector.Filter()
-        out = f._merge_system("", "INJECTED")
-        assert out == (
-            startup_context_injector._CTX_BEGIN
-            + "\nINJECTED\n"
-            + startup_context_injector._CTX_END
-        )
 
-    def test_preserves_existing_prompt(self):
-        f = startup_context_injector.Filter()
-        out = f._merge_system("You are helpful.", "INJECTED")
-        assert out.startswith("You are helpful.")
-        assert "INJECTED" in out
+class TestStripInjected:
+    """Test _strip_injected: removes our messages, keeps everything else."""
 
-    def test_operator_prompt_stays_ahead_of_the_block(self):
-        """Static operator prompt first, volatile injected block last: caching."""
+    def test_removes_previous_injection(self):
         f = startup_context_injector.Filter()
-        out = f._merge_system("You are helpful.", "INJECTED")
-        assert out.index("You are helpful.") < out.index("INJECTED")
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            _injected("OLD"),
+            {"role": "user", "content": "hi"},
+        ]
+        f._strip_injected(messages)
+        assert [m["content"] for m in messages] == [
+            "You are helpful.",
+            "hi",
+        ]
 
-    def test_idempotent_second_call(self):
-        """A block left by a previous call is replaced, not stacked."""
+    def test_removes_standalone_time_only_injection(self):
         f = startup_context_injector.Filter()
-        once = f._merge_system("You are helpful.", "INJECTED")
-        twice = f._merge_system(once, "INJECTED")
-        assert twice == once
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            {
+                "role": "system",
+                "content": "<current_time>\n2026-01-01\n</current_time>",
+            },
+        ]
+        f._strip_injected(messages)
+        assert len(messages) == 1
 
-    def test_stale_block_replaced(self):
+    def test_removes_leading_injection(self):
+        """No operator prompt: our message sits at index 0 and is removed."""
         f = startup_context_injector.Filter()
-        once = f._merge_system("You are helpful.", "OLD")
-        updated = f._merge_system(once, "NEW")
-        assert "OLD" not in updated
-        assert "NEW" in updated
-        assert updated.count("owuinc:context:begin") == 1
+        messages = [_injected("OLD"), {"role": "user", "content": "hi"}]
+        f._strip_injected(messages)
+        assert [m["role"] for m in messages] == ["user"]
+
+    def test_keeps_operator_prompt_mentioning_file_wrapper(self):
+        """<file> mentioned mid-prompt (not at the start) is not ours."""
+        f = startup_context_injector.Filter()
+        prompt = 'Rules: never write a literal <file path="x"> tag.'
+        messages = [{"role": "system", "content": prompt}]
+        f._strip_injected(messages)
+        assert messages[0]["content"] == prompt
+
+    def test_strips_legacy_marker_block(self):
+        f = startup_context_injector.Filter()
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are helpful.\n"
+                    + startup_context_injector._CTX_BEGIN
+                    + "\nold block\n"
+                    + startup_context_injector._CTX_END
+                ),
+            },
+            {"role": "user", "content": "hi"},
+        ]
+        f._strip_injected(messages)
+        assert messages[0]["content"] == "You are helpful."
+
+    def test_drops_message_reduced_to_empty_by_legacy_strip(self):
+        f = startup_context_injector.Filter()
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    startup_context_injector._CTX_BEGIN
+                    + "\nold block\n"
+                    + startup_context_injector._CTX_END
+                ),
+            },
+            {"role": "user", "content": "hi"},
+        ]
+        f._strip_injected(messages)
+        assert [m["role"] for m in messages] == ["user"]
+
+    def test_lone_begin_marker_is_not_stripped(self):
+        """A begin marker without its end is not a block: kept intact."""
+        f = startup_context_injector.Filter()
+        prompt = f"operator prompt {startup_context_injector._CTX_BEGIN}"
+        messages = [{"role": "system", "content": prompt}]
+        f._strip_injected(messages)
+        assert messages[0]["content"] == prompt
+
+
+class TestPlaceInjected:
+    """Test _place_injected: own system message, after the operator prompt."""
+
+    def test_inserts_after_operator_prompt(self):
+        f = startup_context_injector.Filter()
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "hi"},
+        ]
+        f._place_injected(messages, "INJECTED")
+        assert [m["role"] for m in messages] == ["system", "system", "user"]
+        assert messages[1]["content"] == "INJECTED"
+
+    def test_inserts_first_when_no_operator_prompt(self):
+        f = startup_context_injector.Filter()
+        messages = [{"role": "user", "content": "hi"}]
+        f._place_injected(messages, "INJECTED")
+        assert messages[0] == {"role": "system", "content": "INJECTED"}
+
+    def test_operator_prompt_is_untouched(self):
+        f = startup_context_injector.Filter()
+        messages = [{"role": "system", "content": "You are helpful."}]
+        f._place_injected(messages, "INJECTED")
+        assert messages[0]["content"] == "You are helpful."
 
 
 class TestRequestMerge:
@@ -287,7 +366,9 @@ class TestRequestMerge:
         assert out is body
         assert len(body["messages"]) == 1
 
-    async def test_request_merges_into_existing_system(self, monkeypatch):
+    async def test_request_keeps_operator_prompt_and_adds_own_message(
+        self, monkeypatch
+    ):
         f = startup_context_injector.Filter()
 
         async def fake_build(user=None, count_tokens=True):
@@ -296,9 +377,8 @@ class TestRequestMerge:
         monkeypatch.setattr(f, "_build_context", fake_build)
         body = {"messages": [{"role": "system", "content": "You are helpful."}]}
         out = await f.request(body)
-        content = out["messages"][0]["content"]
-        assert "You are helpful." in content
-        assert "INJECTED" in content
+        assert out["messages"][0]["content"] == "You are helpful."
+        assert out["messages"][1]["content"] == "INJECTED"
 
     async def test_request_inserts_system_when_absent(self, monkeypatch):
         f = startup_context_injector.Filter()
@@ -311,6 +391,26 @@ class TestRequestMerge:
         out = await f.request(body)
         assert out["messages"][0]["role"] == "system"
         assert "INJECTED" in out["messages"][0]["content"]
+
+    async def test_request_replaces_previous_injection(self, monkeypatch):
+        """A second provider call replaces, never stacks."""
+        f = startup_context_injector.Filter()
+
+        async def fake_build(user=None, count_tokens=True):
+            return ["INJECTED"], [{"name": "x", "tokens": 1}]
+
+        monkeypatch.setattr(f, "_build_context", fake_build)
+        body = {
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                _injected("stale context"),
+                {"role": "user", "content": "hi"},
+            ]
+        }
+        out = await f.request(body)
+        contents = [m["content"] for m in out["messages"]]
+        assert "stale context" not in "\n".join(contents)
+        assert contents.count("INJECTED") == 1
 
 
 class TestIsTurnStart:
@@ -436,12 +536,26 @@ class TestInjectorBlacklist:
 
     def test_plan_daily_uses_user_timezone(self):
         f = startup_context_injector.Filter()
-        f.valves.FILES_TO_INJECT = ""
+        f.valves.FILES_TO_INJECT = "AGENTS.md"
         f.valves.INJECT_TODAY = True
         labels = [
             name for name, _ in f._plan_file_paths({"timezone": "Pacific/Kiritimati"})
         ]
-        assert len(labels) == 1
+        assert len(labels) == 2
+
+    def test_empty_files_to_inject_falls_back_to_schema_default(self):
+        f = startup_context_injector.Filter()
+        f.valves.FILES_TO_INJECT = "   "
+        f.valves.INJECT_TODAY = False
+        labels = [name for name, _ in f._plan_file_paths()]
+        assert labels == ["AGENTS.md"]
+
+    def test_whitespace_only_files_to_inject_falls_back(self):
+        f = startup_context_injector.Filter()
+        f.valves.FILES_TO_INJECT = " \t "
+        f.valves.INJECT_TODAY = False
+        labels = [name for name, _ in f._plan_file_paths()]
+        assert labels == ["AGENTS.md"]
 
     def test_timezone_valve_beats_user_timezone(self):
         f = startup_context_injector.Filter()
@@ -461,11 +575,14 @@ class TestInjectorBlacklist:
 
     def test_plan_daily_uses_timezone_valve(self):
         f = startup_context_injector.Filter()
-        f.valves.FILES_TO_INJECT = ""
+        f.valves.FILES_TO_INJECT = "AGENTS.md"
         f.valves.INJECT_TODAY = True
         f.valves.TIMEZONE = "Pacific/Kiritimati"
         expected = "memory/" + f._get_log_filename(0, ZoneInfo("Pacific/Kiritimati"))
-        assert [name for name, _ in f._plan_file_paths()] == [expected]
+        assert [name for name, _ in f._plan_file_paths()] == [
+            "AGENTS.md",
+            expected,
+        ]
 
     def test_daily_logs_follow_the_static_files(self):
         """Logs append at the tail; they change on every append and must not sit
@@ -649,7 +766,7 @@ class TestRequestPassesUser:
 
 
 class TestContextOrdering:
-    """The volatile time line goes last so everything ahead of it stays cacheable."""
+    """Files stay in a stable order so the prefix cache keeps hitting."""
 
     class StubClient:
         def __init__(self, *args, **kwargs):
@@ -658,14 +775,12 @@ class TestContextOrdering:
         async def close(self):
             pass
 
-    async def _build(
-        self, monkeypatch, inject_time: bool = True, inject_today: bool = False
-    ):
+    async def _build(self, monkeypatch, inject_today: bool = False):
         monkeypatch.setattr(startup_context_injector, "WebDAVClient", self.StubClient)
         f = startup_context_injector.Filter()
         f.valves.FILES_TO_INJECT = "AGENTS.md,MEMORY.md"
         f.valves.INJECT_TODAY = inject_today
-        f.valves.INJECT_TIME = inject_time
+        f.valves.NEXTCLOUD_BASE_URL = "https://nc.example"
 
         async def fake_download(client, wpath):
             return "body of " + wpath.rsplit("/", 1)[-1]
@@ -673,31 +788,18 @@ class TestContextOrdering:
         monkeypatch.setattr(f, "_download_file", fake_download)
         return await f._build_context()
 
-    async def test_time_line_follows_the_files(self, monkeypatch):
-        contexts, info = await self._build(monkeypatch, inject_time=True)
-        assert [i["name"] for i in info] == ["AGENTS.md", "MEMORY.md", "session_start"]
-        assert contexts[0].startswith('<file path="AGENTS.md">')
-        assert contexts[-1].startswith("<session_start>")
+    async def test_stable_prefix_across_calls(self, monkeypatch):
+        first, _ = await self._build(monkeypatch)
+        second, _ = await self._build(monkeypatch)
+        assert first == second
 
-    async def test_stable_prefix_excludes_the_time_line(self, monkeypatch):
-        first, _ = await self._build(monkeypatch, inject_time=True)
-        second, _ = await self._build(monkeypatch, inject_time=True)
-        assert first[:-1] == second[:-1]
-        assert first[-1] != ""
-
-    async def test_inject_time_off_emits_no_time_line(self, monkeypatch):
-        contexts, info = await self._build(monkeypatch, inject_time=False)
-        assert [i["name"] for i in info] == ["AGENTS.md", "MEMORY.md"]
-        assert not any(c.startswith("<session_start>") for c in contexts)
-
-    async def test_volatile_tail_is_log_then_time(self, monkeypatch):
-        """Static files, then the log that appends, then the time line."""
+    async def test_volatile_tail_is_the_log(self, monkeypatch):
+        """Static files, then the log that appends."""
         contexts, info = await self._build(monkeypatch, inject_today=True)
         names = [i["name"] for i in info]
         assert names[:2] == ["AGENTS.md", "MEMORY.md"]
-        assert names[-2].startswith("memory/")
-        assert names[-1] == "session_start"
-        assert contexts[-2].startswith('<file path="memory/')
+        assert names[-1].startswith("memory/")
+        assert contexts[-1].startswith('<file path="memory/')
 
 
 class TestUserTzValveFallback:
@@ -746,50 +848,164 @@ class TestUserTzValveFallback:
         assert sum("TIMEZONE valve" in r.message for r in caplog.records) == 1
 
 
-class TestContextBlockMarkers:
+class TestNoMarkerInPrompt:
+    """The prompt text carries no owuinc:context wrapper comments."""
+
     def _filter(self):
         return startup_context_injector.Filter()
 
-    def test_merge_is_idempotent(self):
+    async def _request(self, monkeypatch, contexts=("CTX",)):
         f = self._filter()
-        once = f._merge_system("operator prompt", "alpha")
-        twice = f._merge_system(once, "beta")
-        assert once.count(startup_context_injector._CTX_BEGIN) == 1
-        assert "alpha" not in twice
-        assert twice.count(startup_context_injector._CTX_BEGIN) == 1
-        assert "beta" in twice
 
-    def test_operator_prompt_is_preserved(self):
-        f = self._filter()
-        merged = f._merge_system("You are a helpful assistant.", "ctx")
-        assert merged.startswith("You are a helpful assistant.")
-        assert merged.endswith(
-            startup_context_injector._CTX_BEGIN
-            + "\nctx\n"
-            + startup_context_injector._CTX_END
-        )
+        async def fake_build(user=None, count_tokens=True):
+            return list(contexts), [{"name": "x", "tokens": 1}]
 
-    def test_legacy_block_is_replaced_on_upgrade(self):
-        f = self._filter()
-        legacy = (
-            "operator prompt\n"
-            f"{startup_context_injector._CTX_BEGIN_LEGACY}\n"
-            "old block\n"
-            f"{startup_context_injector._CTX_END_LEGACY}"
-        )
-        merged = f._merge_system(legacy, "new")
-        assert "old block" not in merged
-        assert "new" in merged
-        assert merged.count(startup_context_injector._CTX_BEGIN) == 1
-        assert startup_context_injector._CTX_BEGIN_LEGACY not in merged
+        monkeypatch.setattr(f, "_build_context", fake_build)
+        body = {"messages": [{"role": "system", "content": "You are helpful."}]}
+        return await f.request(body)
 
-    def test_lone_begin_marker_is_not_stripped(self):
-        """A begin marker without its end is not a block: it is not removed
-        (and the block appended this run still lands intact)."""
+    async def test_no_marker_comments_emitted(self, monkeypatch):
+        out = await self._request(monkeypatch)
+        text = "\n".join(m["content"] for m in out["messages"])
+        assert "owuinc:context" not in text
+
+    async def test_no_marker_comments_on_replace(self, monkeypatch):
         f = self._filter()
-        merged = f._merge_system(
-            f"operator prompt {startup_context_injector._CTX_BEGIN}", "ctx"
+
+        async def fake_build(user=None, count_tokens=True):
+            return ["CTX"], [{"name": "x", "tokens": 1}]
+
+        monkeypatch.setattr(f, "_build_context", fake_build)
+        body = {
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                _injected("stale"),
+            ]
+        }
+        out = await f.request(body)
+        text = "\n".join(m["content"] for m in out["messages"])
+        assert "stale" not in text
+        assert "owuinc:context" not in text
+        assert "CTX" in text
+
+    async def test_legacy_block_still_stripped_on_upgrade(self, monkeypatch):
+        f = self._filter()
+
+        async def fake_build(user=None, count_tokens=True):
+            return ["new"], [{"name": "x", "tokens": 1}]
+
+        monkeypatch.setattr(f, "_build_context", fake_build)
+        body = {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "operator prompt\n"
+                        f"{startup_context_injector._CTX_BEGIN_LEGACY}\n"
+                        "old block\n"
+                        f"{startup_context_injector._CTX_END_LEGACY}"
+                    ),
+                }
+            ]
+        }
+        out = await f.request(body)
+        prompt = out["messages"][0]["content"]
+        assert "old block" not in prompt
+        assert "new" in "\n".join(m["content"] for m in out["messages"])
+        assert prompt == "operator prompt"
+
+
+class TestPartialDownloadResilience:
+    """A broken file (or base URL) skips itself; the rest still injects."""
+
+    class StubClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def close(self):
+            pass
+
+    async def _build(self, monkeypatch, failing: set[str]):
+        monkeypatch.setattr(startup_context_injector, "WebDAVClient", self.StubClient)
+        f = startup_context_injector.Filter()
+        f.valves.FILES_TO_INJECT = "AGENTS.md,MEMORY.md"
+        f.valves.INJECT_TODAY = False
+        f.valves.NEXTCLOUD_BASE_URL = "https://nc.example"
+
+        async def fake_download(client, wpath):
+            name = wpath.rsplit("/", 1)[-1]
+            if name in failing:
+                raise OSError(f"connection refused for {name}")
+            return "body of " + name
+
+        monkeypatch.setattr(f, "_download_file", fake_download)
+        return await f._build_context()
+
+    async def test_failed_download_skips_only_that_file(self, monkeypatch):
+        contexts, info = await self._build(monkeypatch, failing={"MEMORY.md"})
+        assert [i["name"] for i in info] == ["AGENTS.md"]
+        assert len(contexts) == 1
+
+    async def test_all_downloads_fail_yields_empty_context(self, monkeypatch):
+        contexts, info = await self._build(
+            monkeypatch, failing={"AGENTS.md", "MEMORY.md"}
         )
-        assert "operator prompt" in merged
-        assert startup_context_injector._CTX_BEGIN in merged
-        assert "ctx" in merged
+        assert contexts == []
+        assert info == []
+
+    async def test_no_files_available_emits_status_on_turn_start(self, monkeypatch):
+        f = startup_context_injector.Filter()
+
+        async def fake_build(user=None, count_tokens=True):
+            return [], []
+
+        monkeypatch.setattr(f, "_build_context", fake_build)
+        events = []
+
+        async def emitter(event):
+            events.append(event)
+
+        await f.request({"messages": [{"role": "user"}]}, __event_emitter__=emitter)
+        assert len(events) == 1
+        assert "no files available" in events[0]["data"]["description"]
+
+
+class TestUserValvesSchemaSplit:
+    """UserValves is a deliberate strict subset of Valves (admin lock).
+
+    NEXTCLOUD_BASE_URL / REQUEST_TIMEOUT / priority exist only on Valves:
+    OWUI never offers them to users, and a forged or stale __user__
+    payload carrying them must not reach the merged valves.
+    """
+
+    ADMIN_ONLY = ["NEXTCLOUD_BASE_URL", "REQUEST_TIMEOUT", "priority"]
+
+    def test_user_valves_schema_subset(self):
+        for (
+            name,
+            field,
+        ) in startup_context_injector.Filter.UserValves.model_fields.items():
+            assert name in startup_context_injector.Filter.Valves.model_fields
+            vf = startup_context_injector.Filter.Valves.model_fields[name]
+            assert vf.default == field.default
+            assert vf.annotation == field.annotation
+
+    def test_admin_only_fields_absent_from_user_schema(self):
+        for name in self.ADMIN_ONLY:
+            assert name in startup_context_injector.Filter.Valves.model_fields
+            assert name not in startup_context_injector.Filter.UserValves.model_fields
+
+    def test_forged_admin_only_keys_are_ignored(self):
+        f = startup_context_injector.Filter()
+        f.valves.NEXTCLOUD_BASE_URL = "https://nc.example"
+        merged = f._merge_user_valves(
+            f.valves,
+            {
+                "NEXTCLOUD_BASE_URL": "https://evil.example",
+                "REQUEST_TIMEOUT": "999",
+                "priority": "99",
+            },
+            type(f).UserValves,
+        )
+        assert merged.NEXTCLOUD_BASE_URL == "https://nc.example"
+        assert merged.REQUEST_TIMEOUT == 10

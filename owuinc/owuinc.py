@@ -4,7 +4,7 @@ author: Soakedcardinal
 git_url: https://github.com/soakedcardinal/owuinc
 description: Manage files, tasks, and calendars via WebDAV and CalDAV.
 requirements: caldav>=3.3.1,icalendar>=7.3.0,aiowebdav2>=0.6.2,pydantic>=2,tiktoken>=0.13,aiohttp>=3.13,python-dateutil>=2.9
-version: 4.0.2
+version: 4.2.0
 license: MIT
 """
 
@@ -12,6 +12,7 @@ import asyncio
 import fnmatch
 import functools
 import inspect
+import logging
 import os
 import re
 import time
@@ -175,54 +176,83 @@ def _sanitize(msg: str, secrets: tuple[str, ...] = ()) -> str:
     return msg
 
 
-def _format_result(response: dict) -> str:
-    """Format a tool response for status display."""
-    if response.get("result") == "False":
-        return response.get("details", "error")
-    data = response.get("data")
-    if data is None:
-        return "Done"
-    if isinstance(data, list):
-        return f"{len(data)} items" if data else "empty"
-    if isinstance(data, dict):
-        if "matches" in data:
-            m, s = len(data["matches"]), len(data.get("skipped", []))
-            return f"{m} match{'es' if m != 1 else ''}" + (
-                f" ({s} skipped)" if s else ""
-            )
-        return str(data.get("summary", "Done"))
-    if isinstance(data, str):
-        return data[:120] + "..." if len(data) > 120 else data
-    return "Done"
+_LIST_NOUNS = {
+    "ls": "entries",
+    "find": "hits",
+    "tasks": "tasks",
+    "task_lists": "lists",
+    "calendar_events": "events",
+    "calendars": "calendars",
+}
 
 
-def _token_suffix(data) -> str:
-    """Return ' N tokens' suffix for responses with significant content."""
-    if isinstance(data, str):
-        return f" {_count_tokens(data)} tokens"
-    if isinstance(data, list):
-        combined = "\n".join(
-            str(item.get("summary", item)) if isinstance(item, dict) else str(item)
-            for item in data
+def _fmt_tokens(n: int) -> str:
+    """Compact token count: 940t / 1.3kt / 2.4Mt."""
+    if n < 1000:
+        return f"{n}t"
+    if n < 1_000_000:
+        s = f"{n / 1000:.1f}kt"
+        return s.replace(".0k", "k")
+    return f"{n / 1_000_000:.1f}Mt"
+
+
+def _fmt_bytes(n: int) -> str:
+    """Compact byte count: 214B / 12.4KB / 1.8MB."""
+    if n < 1000:
+        return f"{n}B"
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}KB"
+    return f"{n / 1_000_000:.1f}MB"
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    """Compact duration: 38ms / 0.4s / 12.3s / 1m05s."""
+    if seconds < 1:
+        return f"{round(seconds * 1000)}ms"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    return f"{int(seconds // 60)}m{round(seconds % 60):02d}s"
+
+
+def _message_text(message: dict) -> str:
+    """Text content of one chat message, for token counting."""
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "\n".join(
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
         )
-        if combined:
-            return f" {_count_tokens(combined)} tokens"
-    return ""
+    else:
+        text = ""
+    tool_calls = message.get("toolCalls") or message.get("tool_calls")
+    if isinstance(tool_calls, list):
+        text += "\n".join(
+            str(tc.get("function", {}).get("arguments", ""))
+            for tc in tool_calls
+            if isinstance(tc, dict)
+        )
+    return text
 
 
-def _token_line(op: str, data) -> str:
-    """Return a token-count line for operations that return content."""
-    if op in ("cat", "tasks", "calendar_events"):
-        return _token_suffix(data).strip()
-    return ""
+def _prompt_tokens(messages: list) -> int:
+    """Token count of the full outgoing prompt (all messages)."""
+    return _count_tokens(
+        "\n".join(_message_text(m) for m in messages if isinstance(m, dict))
+    )
 
 
-def _format_status(op: str, kwargs: dict, response: dict) -> str:
-    """Format a bash-style command string for status display."""
-    data = response.get("data")
-    if response.get("result") == "False":
-        return f"{op}: {response.get('details', 'error')}"
+def _ctx_tag(messages: list) -> str:
+    """'ctx 5.1kt' — prompt size the call was made against."""
+    return f"ctx {_fmt_tokens(_prompt_tokens(messages))}"
 
+
+def _cmd_str(op: str, kwargs: dict) -> str:
+    """Bash-style command rendering of the call, without result stats."""
     if op == "cat":
         path = kwargs.get("path", "")
         lines = ""
@@ -230,26 +260,20 @@ def _format_status(op: str, kwargs: dict, response: dict) -> str:
             lines = f" -o {kwargs['offset']}"
             if kwargs.get("limit") is not None:
                 lines += f" -l {kwargs['limit']}"
-        cmd = f"cat{lines} {path}"
-        tok = _token_line(op, data)
-        return f"{cmd}\n{tok}" if tok else cmd
+        return f"cat{lines} {path}"
 
     if op in ("write", "append"):
         return f"{op} {kwargs.get('path', '')}"
 
     if op == "edit":
-        path = kwargs.get("file_path", "")
-        return f"edit {path}"
+        return f"edit {kwargs.get('file_path', '')}"
 
     if op == "mkdir":
-        path = kwargs.get("path", "")
-        return f"mkdir -p {path}"
+        return f"mkdir -p {kwargs.get('path', '')}"
 
     if op == "ls":
         path = kwargs.get("path") or "."
-        flags = ""
-        if kwargs.get("detail"):
-            flags = " -la"
+        flags = " -la" if kwargs.get("detail") else ""
         return f"ls{flags} {path}"
 
     if op == "find":
@@ -262,11 +286,9 @@ def _format_status(op: str, kwargs: dict, response: dict) -> str:
         pattern = kwargs.get("pattern", "")
         path = kwargs.get("path")
         include = kwargs.get("include")
-        flags = "-r"
         inc = f" --include={include}" if include else ""
         loc = f" {path}" if path else ""
-        matches = len(data.get("matches", [])) if isinstance(data, dict) else 0
-        return f"grep {flags}{inc} '{pattern}'{loc}  # {matches} matches"
+        return f"grep -r{inc} '{pattern}'{loc}"
 
     if op == "stat":
         return f"stat {kwargs.get('path', '')}"
@@ -274,63 +296,105 @@ def _format_status(op: str, kwargs: dict, response: dict) -> str:
     if op == "rm":
         paths = kwargs.get("paths", [])
         paths_str = " ".join(paths) if isinstance(paths, list) else str(paths)
-        out = f"rm -rf {paths_str}"
-        if isinstance(data, list):
-            failed = sum(
-                1 for d in data if isinstance(d, dict) and d.get("result") == "False"
-            )
-            if failed:
-                out += f"  # {failed} failed"
-        return out
+        return f"rm -rf {paths_str}"
 
     if op in ("mv", "cp"):
         flag = " -r" if op == "cp" else ""
         src, dst = kwargs.get("src", ""), kwargs.get("dst", "")
         return f"{op}{flag} {src} {dst}"
 
-    if op in ("calendars", "task_lists"):
-        n = len(data) if isinstance(data, list) else 0
-        noun = "calendars" if op == "calendars" else "lists"
-        return f"{op}  # {n} {noun}"
+    if op in ("tasks", "calendar_events"):
+        name = kwargs.get("list_name") if op == "tasks" else kwargs.get("calendar_name")
+        return f"{op} {name or '(default)'}"
 
-    if op == "tasks":
-        list_name = kwargs.get("list_name") or "(default)"
-        cmd = f"tasks {list_name}"
-        tok = _token_line(op, data)
-        return f"{cmd}\n{tok}" if tok else cmd
-
-    if op == "add_task":
-        summary = kwargs.get("summary", "")
-        list_name = kwargs.get("list_name") or "(default)"
-        return f"add_task '{summary}' {list_name}"
-
-    if op in ("edit_task", "complete_task", "delete_task"):
+    if op in (
+        "add_task",
+        "edit_task",
+        "complete_task",
+        "delete_task",
+        "edit_calendar_event",
+        "delete_calendar_event",
+    ):
         target = kwargs.get("summary") or kwargs.get("uid") or "(unknown)"
-        list_name = kwargs.get("list_name") or "(default)"
-        return f"{op} '{target}' {list_name}"
+        name = kwargs.get("list_name") if "task" in op else kwargs.get("calendar_name")
+        return f"{op} '{target}' {name or '(default)'}"
 
     if op == "create_calendar_event":
         summary = kwargs.get("summary", "")
         cal = kwargs.get("calendar_name") or "(default)"
         return f"create_event '{summary}' {cal}"
 
-    if op == "edit_calendar_event":
-        target = kwargs.get("summary") or kwargs.get("uid") or "(unknown)"
-        cal = kwargs.get("calendar_name") or "(default)"
-        return f"edit_event '{target}' {cal}"
+    return op
 
-    if op == "calendar_events":
-        cal = kwargs.get("calendar_name") or "(default)"
-        cmd = f"calendar_events {cal}"
-        tok = _token_line(op, data)
-        return f"{cmd}\n{tok}" if tok else cmd
 
-    if op == "delete_calendar_event":
-        target = kwargs.get("summary") or kwargs.get("uid") or "(unknown)"
-        cal = kwargs.get("calendar_name") or "(default)"
-        return f"delete_event '{target}' {cal}"
+def _result_stats(op: str, kwargs: dict, data) -> list[str]:
+    """Result-content segments: tokens, lines, bytes, counts."""
+    stats: list[str] = []
+    if data is None:
+        return stats
+    if op == "cat" and isinstance(data, str):
+        if data:
+            stats.append(_fmt_tokens(_count_tokens(data)))
+            stats.append(f"{data.count(chr(10)) + 1}ln")
+            stats.append(_fmt_bytes(len(data.encode("utf-8"))))
+        return stats
+    if op == "grep" and isinstance(data, dict):
+        matches = data.get("matches")
+        if isinstance(matches, list):
+            stats.append(f"{len(matches)} matches")
+            if matches:
+                stats.append(
+                    _fmt_tokens(_count_tokens("\n".join(str(m) for m in matches)))
+                )
+        if data.get("truncated"):
+            stats.append("truncated")
+        return stats
+    if op == "rm" and isinstance(data, list):
+        stats.append(f"{len(data)} deleted")
+        failed = sum(
+            1 for d in data if isinstance(d, dict) and d.get("result") == "False"
+        )
+        if failed:
+            stats.append(f"{failed} failed")
+        return stats
+    if isinstance(data, dict) and isinstance(data.get("size_bytes"), int):
+        stats.append(_fmt_bytes(data["size_bytes"]))
+        return stats
+    if isinstance(data, list) and data:
+        stats.append(f"{len(data)} {_LIST_NOUNS.get(op, 'items')}")
+        combined = "\n".join(
+            (
+                str(item["summary"])
+                if isinstance(item, dict) and item.get("summary")
+                else str(item)
+            )
+            for item in data
+        )
+        if combined.strip():
+            stats.append(_fmt_tokens(_count_tokens(combined)))
+    return stats
 
-    return f"{op}: {_format_result(response)}"
+
+def _format_status(
+    op: str,
+    kwargs: dict,
+    response: dict,
+    elapsed: float | None = None,
+    messages: list | None = None,
+) -> str:
+    """One dense status line: `cmd ▸ stats · 38ms · ctx 5.1kt`."""
+    if response.get("result") == "False":
+        stats = [f"✗ {_cmd_str(op, kwargs)}", str(response.get("details", "error"))]
+    else:
+        stats = [
+            _cmd_str(op, kwargs),
+            *_result_stats(op, kwargs, response.get("data")),
+        ]
+    if elapsed is not None:
+        stats.append(_fmt_elapsed(elapsed))
+    if messages:
+        stats.append(_ctx_tag(messages))
+    return " · ".join(str(s) for s in stats if s)
 
 
 async def _emit(emitter, event: dict):
@@ -341,6 +405,49 @@ async def _emit(emitter, event: dict):
         await emitter(event)
     except Exception:
         pass
+
+
+def _merge_user_valves(admin, user, user_valves_cls):
+    """Overlay per-user valves onto the admin-configured instance valves.
+
+    A user valve wins only when it differs from the UserValves schema
+    default: a user who has configured nothing (or set only, say, their
+    credentials) keeps every admin-set value for the untouched fields. The
+    one tradeoff is that a user cannot set a field *to* the schema default
+    in order to override an admin-configured value. Fields that exist only
+    on Valves (the connection layer and policy valves) are never
+    overridable: keys outside the UserValves schema are ignored, even in a
+    forged __user__ dict.
+
+    The merged valves are returned as a new instance; `admin` is never
+    mutated, and the Tools instance's own valve state is untouched.
+    """
+    if user is None or user_valves_cls is None:
+        return admin
+    data = user.model_dump() if isinstance(user, BaseModel) else dict(user)
+    if not hasattr(type(admin), "model_fields"):
+        return admin
+    overrides = {
+        key: data[key]
+        for key, field in user_valves_cls.model_fields.items()
+        if key in type(admin).model_fields
+        and key in data
+        and data[key] != field.default
+    }
+    if not overrides:
+        logging.getLogger("owuinc").warning(
+            "merge: user_valves received with 0 overrides (keys=%s)",
+            sorted(data.keys()),
+        )
+        return admin
+    merged = admin.model_dump()
+    merged.update(overrides)
+    logging.getLogger("owuinc").warning(
+        "merge: overrides=%s webdav_user_len=%d",
+        sorted(overrides.keys()),
+        len(merged.get("WEBDAV_USERNAME") or ""),
+    )
+    return type(admin)(**merged)
 
 
 def _invalidate_caches(valves) -> None:
@@ -380,8 +487,29 @@ def _safe(func: Callable) -> Callable:
 
         valves = None
         if args and hasattr(args[0], "valves"):
-            valves = args[0].valves
+            # Per-request reassignment, matching how OpenWebUI itself sets
+            # module.valves from the DB before each tool call: the merged
+            # valves must be visible to the tool method body and its client
+            # factories, which read self.valves directly.
+            valves = _merge_user_valves(
+                args[0].valves,
+                (
+                    kwargs.get("__user__", {}).get("valves")
+                    if isinstance(kwargs.get("__user__"), dict)
+                    else None
+                ),
+                (
+                    type(args[0]).UserValves
+                    if hasattr(type(args[0]), "UserValves")
+                    else None
+                ),
+            )
+            args[0].valves = valves
         emitter = kwargs.get("__event_emitter__")
+        messages = kwargs.get("__messages__")
+        if not isinstance(messages, list):
+            messages = None
+        t0 = time.perf_counter()
 
         secrets: tuple[str, ...] = ()
         if valves is not None:
@@ -402,7 +530,13 @@ def _safe(func: Callable) -> Callable:
             if result is not None:
                 response["data"] = result
 
-            desc = _format_status(op, kwargs, response)
+            desc = _format_status(
+                op,
+                kwargs,
+                response,
+                elapsed=time.perf_counter() - t0,
+                messages=messages,
+            )
             await _emit(
                 emitter,
                 {
@@ -437,7 +571,13 @@ def _safe(func: Callable) -> Callable:
                 {
                     "type": "status",
                     "data": {
-                        "description": f"{op}: {details}",
+                        "description": _format_status(
+                            op,
+                            kwargs,
+                            {"result": "False", "details": details},
+                            elapsed=time.perf_counter() - t0,
+                            messages=messages,
+                        ),
                         "done": True,
                     },
                 },
@@ -1049,61 +1189,63 @@ class Tools:
 
     class Valves(BaseModel):
         NEXTCLOUD_BASE_URL: str = Field("", description="Nextcloud server address")
-        WEBDAV_USERNAME: str = Field("")
-        NEXTCLOUD_USERNAME: str = Field("")
+        WEBDAV_USERNAME: str = Field(
+            "",
+            description=("Username from your WebDAV URL (Files app > Files settings)"),
+        )
+        NEXTCLOUD_USERNAME: str = Field(
+            "",
+            description="Your Nextcloud username",
+        )
         NEXTCLOUD_APP_PASSWORD: str = Field(
             "",
+            description="App password from Personal Settings > Security",
             json_schema_extra={"secret": True, "input": {"type": "password"}},
         )
         SANDBOX_DIR: str = Field(
-            default="owuinc",
+            default=".",
             description=(
-                "Directory for all file operations. Leading `/` is optional and "
-                "will be stripped. Directory is auto-created if missing. Set to "
-                "'.' to operate on the Nextcloud root (no sandbox): the valve UI "
-                "cannot save a blank value, and 'Default' resets to 'owuinc', "
-                "not the root."
+                "Folder all file operations stay inside, auto-created if "
+                "missing. '.' = the whole Nextcloud, no sandbox."
             ),
         )
         DEFAULT_CALENDAR: str = Field(
-            default="Personal", description="Default calendar for event operations"
+            default="Personal", description="Calendar used when none is given"
         )
         DEFAULT_TASK_LIST: str = Field(
-            default="Tasks", description="Default task list for task operations"
+            default="Tasks", description="Task list used when none is given"
         )
         DEFAULT_TIMEZONE: str = Field(
             default="UTC",
-            description="Fallback timezone when the user profile has none",
+            description="Timezone used when the user profile has none",
         )
         CALENDAR_WHITELIST: str = Field(
             default="Personal",
-            description=(
-                "Comma-separated list of allowed calendars (default-deny: only listed calendars are accessible)."
-            ),
+            description="Allowed calendars, comma-separated (default-deny)",
         )
         TASK_LIST_WHITELIST: str = Field(
             default="Tasks",
-            description=(
-                "Comma-separated list of allowed task lists (default-deny: only listed task lists are accessible)."
-            ),
+            description="Allowed task lists, comma-separated (default-deny)",
         )
         FILE_BLACKLIST: str = Field(
             default="",
             description=(
-                "Comma-separated paths (relative to sandbox root) to exclude from all file operations. SECURITY NOTE: uses default-allow semantics (empty = no restrictions). The primary file boundary is SANDBOX_DIR. CALENDAR_WHITELIST and TASK_LIST_WHITELIST use default-deny semantics — only explicitly listed calendars/task lists are accessible."
+                "Sandbox-relative paths excluded from all file operations, "
+                "comma-separated. Empty = no restrictions."
             ),
         )
         READ_ONLY_PATHS: str = Field(
             default="",
             description=(
-                "Comma-separated paths (relative to sandbox root) the agent may read (cat/ls/grep/stat) but never modify via write/append/edit/rm/mv/cp. SECURITY NOTE: uses default-allow semantics (empty = no restrictions). Example: set to the files the startup-context filter injects as system prompt (e.g. AGENTS.md,SOUL.md,IDENTITY.md) if you want the agent to keep them immutable."
+                "Sandbox-relative paths the agent can read but not modify, "
+                "comma-separated. Empty = no restrictions."
             ),
         )
         WEBDAV_TIMEOUT: int = Field(
             default=10,
             ge=1,
             le=120,
-            description="WebDAV request timeout in seconds (1-120)",
+            description="WebDAV timeout in seconds (1-120)",
         )
         CALDAV_TIMEOUT: int = Field(
             default=30,
@@ -1116,12 +1258,84 @@ class Tools:
             ),
         )
 
+    class UserValves(BaseModel):
+        """Per-user valve overrides.
+
+        Set per user in OpenWebUI's user-valve UI; a value here overrides
+        the instance (admin) valve whenever it differs from the default.
+        One shared owuinc instance can therefore serve every Nextcloud
+        account: each user configures their own credentials and sandbox.
+        Fields left at their default fall through to the instance valves.
+
+        Deliberately not derived from Valves: NEXTCLOUD_BASE_URL,
+        WEBDAV_TIMEOUT and CALDAV_TIMEOUT exist only there (the shared
+        connection layer), so OpenWebUI never offers them to users and
+        stored per-user values for them are dropped. Defaults here must
+        mirror the Valves defaults (guarded by
+        test_user_valves_schema_subset).
+        """
+
+        WEBDAV_USERNAME: str = Field(
+            "",
+            description=("Username from your WebDAV URL (Files app > Files settings)"),
+        )
+        NEXTCLOUD_USERNAME: str = Field("", description="Your Nextcloud username")
+        NEXTCLOUD_APP_PASSWORD: str = Field(
+            "",
+            description="Your owuinc app password (Personal Settings > Security)",
+            json_schema_extra={"secret": True, "input": {"type": "password"}},
+        )
+        SANDBOX_DIR: str = Field(
+            default=".",
+            description=(
+                "Folder all file operations stay inside, auto-created if "
+                "missing. '.' = your whole Nextcloud, no sandbox."
+            ),
+        )
+        DEFAULT_CALENDAR: str = Field(
+            default="Personal", description="Calendar used when none is given"
+        )
+        DEFAULT_TASK_LIST: str = Field(
+            default="Tasks", description="Task list used when none is given"
+        )
+        DEFAULT_TIMEZONE: str = Field(
+            default="UTC",
+            description="Timezone used when the user profile has none",
+        )
+        CALENDAR_WHITELIST: str = Field(
+            default="Personal",
+            description="Allowed calendars, comma-separated (default-deny)",
+        )
+        TASK_LIST_WHITELIST: str = Field(
+            default="Tasks",
+            description="Allowed task lists, comma-separated (default-deny)",
+        )
+        FILE_BLACKLIST: str = Field(
+            default="",
+            description=(
+                "Sandbox-relative paths excluded from all file operations, "
+                "comma-separated. Empty = no restrictions."
+            ),
+        )
+        READ_ONLY_PATHS: str = Field(
+            default="",
+            description=(
+                "Sandbox-relative paths the agent can read but not modify, "
+                "comma-separated. Empty = no restrictions."
+            ),
+        )
+
     # -- Client factories --
 
     def _webdav_client(self):
         """Create a WebDAV client configured from valves."""
         base = self.valves.NEXTCLOUD_BASE_URL
         wd_user = self.valves.WEBDAV_USERNAME
+        if not base:
+            raise ValueError(
+                "NEXTCLOUD_BASE_URL is empty: set your Nextcloud server "
+                "address in the tool admin valves"
+            )
         url = f"{base}/remote.php/dav/files/{wd_user}/"
         return WebDAVClient(
             url,
@@ -1135,6 +1349,11 @@ class Tools:
     async def _caldav_client(self):
         """Create a CalDAV client configured from valves."""
         base = self.valves.NEXTCLOUD_BASE_URL
+        if not base:
+            raise ValueError(
+                "NEXTCLOUD_BASE_URL is empty: set your Nextcloud server "
+                "address in the tool admin valves"
+            )
         url = f"{base}/remote.php/dav"
         return await get_async_davclient(
             username=self.valves.NEXTCLOUD_USERNAME,
@@ -1786,14 +2005,21 @@ class Tools:
             await client.close()
 
     @caldav_safe
-    async def calendars(self, __event_emitter__=None) -> list[str]:
+    async def calendars(
+        self, __user__: dict = {}, __event_emitter__=None, __messages__: list = []
+    ) -> list[str]:
         """get available calendars"""
         return await self._filtered_collection_names(
             self.valves.CALENDAR_WHITELIST, "VEVENT"
         )
 
     @caldav_safe
-    async def task_lists(self, __event_emitter__=None) -> list[str]:
+    async def task_lists(
+        self,
+        __user__: dict = {},
+        __event_emitter__=None,
+        __messages__: list = [],
+    ) -> list[str]:
         """get available task lists"""
         return await self._filtered_collection_names(
             self.valves.TASK_LIST_WHITELIST, "VTODO"
@@ -1804,7 +2030,13 @@ class Tools:
     # ============================================================
 
     @webdav_safe
-    async def mkdir(self, path: str, __event_emitter__=None) -> None:
+    async def mkdir(
+        self,
+        path: str,
+        __user__: dict = {},
+        __event_emitter__=None,
+        __messages__: list = [],
+    ) -> None:
         """Create a directory, mkdir -p semantics."""
         full_path = validate_path(path, self.valves)
         self._check_blacklisted(self._get_rel_path(full_path))
@@ -1817,7 +2049,12 @@ class Tools:
 
     @webdav_safe
     async def ls(
-        self, path: str | None = None, detail: bool = False, __event_emitter__=None
+        self,
+        path: str | None = None,
+        detail: bool = False,
+        __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> list[str]:
         """List files and directories. Set detail=True for size/type/modified, bash ls -la style."""
         full_path = validate_path(path, self.valves)
@@ -1828,12 +2065,21 @@ class Tools:
 
             if detail:
                 raw_items = await client.list_with_infos(_webdav_path(full_path))
+                # list_with_infos yields full hrefs ('remote.php/dav/files/<user>/<sandbox>/...')
+                # and does not strip the PROPFIND self-entry, so the collection itself
+                # arrives here; drop it by matching the full DAV href too.
+                self_href = (
+                    f"remote.php/dav/files/{self.valves.WEBDAV_USERNAME}/" + full_path
+                ).rstrip("/")
                 result_list = []
                 for item in raw_items:
                     full_item_path = _strip_leading_slash(item.get("path", "")).rstrip(
                         "/"
                     )
-                    if full_item_path == _strip_leading_slash(full_path).rstrip("/"):
+                    if full_item_path in (
+                        _strip_leading_slash(full_path).rstrip("/"),
+                        self_href,
+                    ):
                         continue
                     rel_item = self._href_rel(item.get("path", ""))
                     if self._is_result_blacklisted(rel_item):
@@ -1875,7 +2121,12 @@ class Tools:
 
     @webdav_safe
     async def find(
-        self, pattern: str, path: str | None = None, __event_emitter__=None
+        self,
+        pattern: str,
+        path: str | None = None,
+        __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> list[str]:
         """Find files by glob pattern, always recursive."""
         target_dir = validate_path(path if path else "", self.valves)
@@ -1939,6 +2190,8 @@ class Tools:
         path: str | None = None,
         include: str | None = None,
         __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> dict:
         """Search file contents with regex, recursively. binary files are skipped."""
         target_dir = validate_path(path if path else "", self.valves)
@@ -2067,7 +2320,12 @@ class Tools:
 
     @webdav_safe
     async def write(
-        self, path: str, content: str | None = None, __event_emitter__=None
+        self,
+        path: str,
+        content: str | None = None,
+        __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> None:
         """Write to a file, overwriting existing content. Creates if missing."""
         if content is None:
@@ -2091,6 +2349,8 @@ class Tools:
         offset: int | None = None,
         limit: int | None = None,
         __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> str:
         """Read a file."""
         if not path:
@@ -2123,7 +2383,12 @@ class Tools:
 
     @webdav_safe
     async def append(
-        self, path: str, content: str | None = None, __event_emitter__=None
+        self,
+        path: str,
+        content: str | None = None,
+        __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> None:
         """Append content to a file, creating it if missing. If the existing content does not end in a newline, one is inserted"""
         if content is None:
@@ -2171,6 +2436,8 @@ class Tools:
         new_string: str,
         replace_all: bool = False,
         __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> None:
         """Exact string replacement. Requires unique match unless replace_all=True."""
         if not old_string:
@@ -2216,7 +2483,13 @@ class Tools:
             await client.close()
 
     @webdav_safe
-    async def rm(self, paths: list[str], __event_emitter__=None) -> list[dict]:
+    async def rm(
+        self,
+        paths: list[str],
+        __user__: dict = {},
+        __event_emitter__=None,
+        __messages__: list = [],
+    ) -> list[dict]:
         """Delete files or directories. Each path is attempted independently and reported per path."""
         client = self._webdav_client()
         results: list[dict] = []
@@ -2296,7 +2569,14 @@ class Tools:
         return d == s or d.startswith(s + "/")
 
     @webdav_safe
-    async def mv(self, src: str, dst: str, __event_emitter__=None) -> None:
+    async def mv(
+        self,
+        src: str,
+        dst: str,
+        __user__: dict = {},
+        __event_emitter__=None,
+        __messages__: list = [],
+    ) -> None:
         """Move or rename a file or directory (recursive for directories)."""
         src_full = validate_path(src, self.valves)
         dst_full = validate_path(dst, self.valves)
@@ -2325,7 +2605,14 @@ class Tools:
             await client.close()
 
     @webdav_safe
-    async def cp(self, src: str, dst: str, __event_emitter__=None) -> None:
+    async def cp(
+        self,
+        src: str,
+        dst: str,
+        __user__: dict = {},
+        __event_emitter__=None,
+        __messages__: list = [],
+    ) -> None:
         """Copy a file or directory recursively."""
         src_full = validate_path(src, self.valves)
         dst_full = validate_path(dst, self.valves)
@@ -2357,7 +2644,13 @@ class Tools:
             await client.close()
 
     @webdav_safe
-    async def stat(self, path: str, __event_emitter__=None) -> dict:
+    async def stat(
+        self,
+        path: str,
+        __user__: dict = {},
+        __event_emitter__=None,
+        __messages__: list = [],
+    ) -> dict:
         """Check a path: exists, isdir, size, modified, created. size and created read n/a where the server exposes none: directories have no aggregate size and there is no creationdate."""
         if not path:
             raise ValueError("path cannot be empty")
@@ -2408,6 +2701,8 @@ class Tools:
         include_uid: bool = False,
         include_completed: bool = False,
         __event_emitter__=None,
+        __user__: dict = {},
+        __messages__: list = [],
     ) -> list[dict]:
         """get tasks from a list. Completed tasks are hidden unless
         include_completed=True (this includes the filed occurrences of
@@ -2436,8 +2731,9 @@ class Tools:
                 uid = str(todo.component["uid"])
                 parent_id = _get_parent_uid(todo.component)
 
+                # omit null fields entirely to keep tool output lean
                 task_map[uid] = {
-                    key: _task_val(todo.component, key)
+                    key: val
                     for key in [
                         "summary",
                         "description",
@@ -2448,6 +2744,7 @@ class Tools:
                         "percent-complete",
                         "due",
                     ]
+                    if (val := _task_val(todo.component, key)) is not None
                 }
                 if parent_id is not None:
                     task_map[uid]["related-to"] = parent_id
@@ -2508,6 +2805,7 @@ class Tools:
         rrule: str | None = None,
         __user__: dict = {},
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> dict:
         """Add a task. Use parent (a task's uid or summary) to make a subtask.
         rrule makes it recurring (e.g. 'FREQ=DAILY;COUNT=5').
@@ -2571,6 +2869,7 @@ class Tools:
         new_related_to: str | None = None,
         __user__: dict = {},
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> None:
         """Edit a task. Target it by uid (exact) or by summary. Only provided
         fields change. If more than one task shares a summary, pass its due
@@ -2664,6 +2963,7 @@ class Tools:
         entire_series: bool = False,
         __user__: dict = {},
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> str:
         """Mark a task as completed, by uid (exact) or by summary.
         Completing one occurrence of a recurring task files that occurrence
@@ -2784,6 +3084,7 @@ class Tools:
         list_name: str | None = None,
         __user__: dict = {},
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> None:
         """Delete a task, by uid (exact) or by summary. If more than one task
         shares a summary, pass due and/or description_contains to
@@ -2845,6 +3146,7 @@ class Tools:
         rrule: str | None = None,
         __user__: dict = {},
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> dict:
         """Create an event. alarms are relative offsets e.g. ['0min', '15min', '1h', '3d', '2w']. Default: ['0min'].
         Returns {uid, summary} so the new event can be targeted by uid."""
@@ -2945,6 +3247,7 @@ class Tools:
         new_rrule: str | None = None,
         remove_rrule: bool = False,
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> None:
         """Edit an event, by uid (exact) or by summary. Only provided fields change. new_alarms: replaces all existing alarms."""
         calendar_name = calendar_name or self.valves.DEFAULT_CALENDAR
@@ -3047,7 +3350,14 @@ class Tools:
                                     if old_dt.tzinfo
                                     else old_dt.replace(tzinfo=zi)
                                 )
-                                e_dt = e_dt + (s_dt - old_aware)
+                                # Wall-clock addition on a ZoneInfo-aware
+                                # datetime re-derives the offset, so a shift
+                                # landing in a DST fold silently loses an
+                                # hour. Shift in absolute time instead.
+                                delta = s_dt - old_aware
+                                e_dt = (
+                                    e_dt.astimezone(timezone.utc) + delta
+                                ).astimezone(zi)
                                 shifted = True
                         if e_dt <= s_dt:
                             raise ValueError("end must be after start")
@@ -3107,6 +3417,7 @@ class Tools:
         include_uid: bool = False,
         __user__: dict = {},
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> list[dict]:
         """Retrieve events from a calendar (next 30 days by default)."""
         calendar_name = calendar_name or self.valves.DEFAULT_CALENDAR
@@ -3243,6 +3554,7 @@ class Tools:
         calendar_name: str | None = None,
         __user__: dict = {},
         __event_emitter__=None,
+        __messages__: list = [],
     ) -> None:
         """Delete an event, by uid (exact) or by summary."""
         calendar_name = calendar_name or self.valves.DEFAULT_CALENDAR

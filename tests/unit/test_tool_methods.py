@@ -420,6 +420,46 @@ class TestTimeoutValveDefaults:
 
 
 # ---------------------------------------------------------------------------
+# Empty NEXTCLOUD_BASE_URL guard
+# ---------------------------------------------------------------------------
+
+
+class TestEmptyBaseUrlGuard:
+    """An unset base URL must fail with an actionable message, not a bare
+    sanitized path: with base='' the client URL is a relative '/remote.php/...'
+    path and aiohttp's InvalidUrlClientError sanitizes to a literal '<path>'.
+    """
+
+    def _tools(self):
+        t = Tools()
+        t.valves.NEXTCLOUD_BASE_URL = ""
+        t.valves.WEBDAV_USERNAME = "wduser"
+        t.valves.NEXTCLOUD_USERNAME = "ncuser"
+        t.valves.NEXTCLOUD_APP_PASSWORD = "secretpass"
+        t.valves.SANDBOX_DIR = "."
+        return t
+
+    async def test_webdav_write_fails_with_actionable_details(self):
+        t = self._tools()
+        res = await t.write(path="x.txt", content="hello")
+        assert res["result"] == "False"
+        assert "NEXTCLOUD_BASE_URL is empty" in res["details"]
+
+    async def test_webdav_ls_fails_with_actionable_details(self):
+        t = self._tools()
+        res = await t.ls(path=".")
+        assert res["result"] == "False"
+        assert "NEXTCLOUD_BASE_URL is empty" in res["details"]
+
+    async def test_details_survive_sanitize(self):
+        from owuinc.owuinc import _sanitize
+
+        t = self._tools()
+        res = await t.write(path="x.txt", content="hello")
+        assert _sanitize(res["details"], ("secretpass", "ncuser")) == res["details"]
+
+
+# ---------------------------------------------------------------------------
 # _check_blacklisted_recursive
 # ---------------------------------------------------------------------------
 
