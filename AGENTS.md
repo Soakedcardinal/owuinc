@@ -19,6 +19,9 @@
 - `pyproject.toml`
 - `ruff.toml`
 - `tests/unit/` — pure functions
+- `tests/schema/` — owui schema-generation contract tests, pinned to
+  `third_party/open-webui` + `langchain-core==1.4.8` (dev dep); see
+  `docs/ext/schema-generation.md`
 - `tests/integration/` — local Radicale (CalDAV, port 5232) and WsgiDAV (WebDAV, port 5233)
 - `tests/integration/owui/` — OpenWebUI plugin integration tests (real server on :5234 + mock LLM on :9999; see its README)
 - `third_party/open-webui/` — git submodule; OpenWebUI source pinned to the release under test
@@ -27,7 +30,9 @@
 
 - `third_party/open-webui/` — full-history clone of open-webui/open-webui, pinned to the
   latest OpenWebUI release. Reference only.
-- Bump the pin after OpenWebUI releases.
+- `third_party/open-webui-docs/` — current open-webui docs checkout (upstream moved
+  docs out of the main repo). Reference only.
+- Bump both pins after OpenWebUI releases.
 
 # SECURITY MODEL
 
