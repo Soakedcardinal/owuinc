@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "owuinc"
-version = "4.2.0"
+version = "4.2.1"
 description = "Manage files, tasks, and calendars via WebDAV and CalDAV."
 readme = "README.md"
 license = {text = "MIT"}
@@ -36,12 +36,13 @@ dev = [
     "httpx",
     # real server for tests/integration/owui; needs python <3.13 and pulls
     # torch/transformers, so only for the dev venv, never the runtime
-    "open-webui==0.11.4",
+    "open-webui==0.14.0",
     "ruff",
     "black",
     "mypy",
     "types-python-dateutil",
     "vulture>=2.16",
+    "langchain-core==1.4.8",
 ]
 
 [tool.setuptools.packages.find]

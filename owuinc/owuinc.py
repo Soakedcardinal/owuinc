@@ -4,7 +4,7 @@ author: Soakedcardinal
 git_url: https://github.com/soakedcardinal/owuinc
 description: Manage files, tasks, and calendars via WebDAV and CalDAV.
 requirements: caldav>=3.3.1,icalendar>=7.3.0,aiowebdav2>=0.6.2,pydantic>=2,tiktoken>=0.13,aiohttp>=3.13,python-dateutil>=2.9
-version: 4.2.0
+version: 4.2.1
 license: MIT
 """
 
@@ -266,7 +266,7 @@ def _cmd_str(op: str, kwargs: dict) -> str:
         return f"{op} {kwargs.get('path', '')}"
 
     if op == "edit":
-        return f"edit {kwargs.get('file_path', '')}"
+        return f"edit {kwargs.get('path', '')}"
 
     if op == "mkdir":
         return f"mkdir -p {kwargs.get('path', '')}"
@@ -1805,7 +1805,7 @@ class Tools:
     def _check_not_sandbox_root(self, full_path: str) -> None:
         """Reject operations that target the sandbox root itself (rm/mv)."""
         target = _strip_leading_slash(full_path).strip("/")
-        root = _strip_leading_slash(self.sandbox_prefix).strip("/")
+        root = _strip_leading_slash(self._sandbox_prefix).strip("/")
         if target == root:
             raise ValueError("operation on sandbox root is not allowed")
 
@@ -1873,14 +1873,14 @@ class Tools:
         )
 
     @property
-    def sandbox_prefix(self) -> str:
+    def _sandbox_prefix(self) -> str:
         """Return the sandbox prefix string (e.g., 'owuinc/'; '/' for the root)."""
         return _normalize_sandbox_dir(self.valves.SANDBOX_DIR) + "/"
 
     def _get_rel_path(self, full_path: str) -> str:
         """Convert a sandbox-prefixed full_path to a relative path."""
-        if full_path.startswith(self.sandbox_prefix):
-            return full_path[len(self.sandbox_prefix) :]
+        if full_path.startswith(self._sandbox_prefix):
+            return full_path[len(self._sandbox_prefix) :]
         return full_path
 
     def _webdav_files_root(self) -> str:
@@ -1914,7 +1914,7 @@ class Tools:
         real path segment rather than the sandbox.
         """
         raw = _strip_leading_slash(str(href)).rstrip("/")
-        prefix = self.sandbox_prefix
+        prefix = self._sandbox_prefix
         if prefix == "/":
             anchor = self._webdav_files_root()
             if raw.startswith(anchor):
@@ -2056,7 +2056,7 @@ class Tools:
         __user__: dict = {},
         __messages__: list = [],
     ) -> list[str]:
-        """List files and directories. Set detail=True for size/type/modified, bash ls -la style."""
+        """List files and directories. detail=True adds size/type/modified."""
         full_path = validate_path(path, self.valves)
         self._check_blacklisted(self._get_rel_path(full_path))
         client = self._webdav_client()
@@ -2193,7 +2193,11 @@ class Tools:
         __user__: dict = {},
         __messages__: list = [],
     ) -> dict:
-        """Search file contents with regex, recursively. binary files are skipped."""
+        """Search file contents with regex, recursively. binary files are skipped.
+
+        :param include: Glob filter on file names relative to path,
+            e.g. '*.py' or '*.{md,txt}' (brace expansion supported).
+        """
         target_dir = validate_path(path if path else "", self.valves)
         search_rel = self._get_rel_path(target_dir)
         self._check_blacklisted(search_rel)
@@ -2327,7 +2331,7 @@ class Tools:
         __user__: dict = {},
         __messages__: list = [],
     ) -> None:
-        """Write to a file, overwriting existing content. Creates if missing."""
+        """Write to a file, overwriting existing content."""
         if content is None:
             content = ""
         full_path = validate_path(path, self.valves)
@@ -2352,7 +2356,11 @@ class Tools:
         __user__: dict = {},
         __messages__: list = [],
     ) -> str:
-        """Read a file."""
+        """Read a file.
+
+        :param offset: 1-based line number to start reading from.
+        :param limit: Maximum number of lines to return.
+        """
         if not path:
             raise ValueError("path cannot be empty")
         if offset is not None and offset < 1:
@@ -2431,7 +2439,7 @@ class Tools:
     @webdav_safe
     async def edit(
         self,
-        file_path: str,
+        path: str,
         old_string: str,
         new_string: str,
         replace_all: bool = False,
@@ -2445,7 +2453,7 @@ class Tools:
         if old_string == new_string:
             raise ValueError("old_string and new_string must be different")
 
-        full_path = validate_path(file_path, self.valves)
+        full_path = validate_path(path, self.valves)
         self._check_blacklisted(self._get_rel_path(full_path))
         self._check_read_only(self._get_rel_path(full_path))
         client = self._webdav_client()
@@ -2651,7 +2659,7 @@ class Tools:
         __event_emitter__=None,
         __messages__: list = [],
     ) -> dict:
-        """Check a path: exists, isdir, size, modified, created. size and created read n/a where the server exposes none: directories have no aggregate size and there is no creationdate."""
+        """Check a path: exists, isdir, size, modified, created."""
         if not path:
             raise ValueError("path cannot be empty")
         full_path = validate_path(path, self.valves)
@@ -2706,7 +2714,11 @@ class Tools:
     ) -> list[dict]:
         """get tasks from a list. Completed tasks are hidden unless
         include_completed=True (this includes the filed occurrences of
-        completed recurring tasks)."""
+        completed recurring tasks).
+
+        :param include_uid: Include task uids in the results, so tasks can
+        be targeted by uid later.
+        """
         list_name = list_name or self.valves.DEFAULT_TASK_LIST
         if not is_whitelisted(self.valves.TASK_LIST_WHITELIST, list_name):
             raise Exception(f"{list_name!r} not whitelisted")
@@ -2871,11 +2883,11 @@ class Tools:
         __event_emitter__=None,
         __messages__: list = [],
     ) -> None:
-        """Edit a task. Target it by uid (exact) or by summary. Only provided
-        fields change. If more than one task shares a summary, pass its due
-        date and/or description_contains (a substring of its description) to
-        pick one. new_related_to: parent task's uid or summary (reparenting is
-        cycle-safe)."""
+        """Edit a task. Exactly one of uid (exact) or summary is required. Only
+        provided fields change. If more than one task shares a summary, pass
+        its due date and/or description_contains (a substring of its
+        description) to pick one. new_related_to: parent task's uid or summary
+        (reparenting is cycle-safe)."""
         list_name = list_name or self.valves.DEFAULT_TASK_LIST
         if not is_whitelisted(self.valves.TASK_LIST_WHITELIST, list_name):
             raise Exception(f"{list_name!r} not whitelisted")
@@ -2965,8 +2977,8 @@ class Tools:
         __event_emitter__=None,
         __messages__: list = [],
     ) -> str:
-        """Mark a task as completed, by uid (exact) or by summary.
-        Completing one occurrence of a recurring task files that occurrence
+        """Mark a task as completed. Exactly one of uid (exact) or summary is
+        required. Completing one occurrence of a recurring task files that occurrence
         as a separate completed task (hidden from tasks() unless
         include_completed=True) and continues the series; the series' next
         due is measured from the completion time (flexible deadline).
@@ -3086,8 +3098,8 @@ class Tools:
         __event_emitter__=None,
         __messages__: list = [],
     ) -> None:
-        """Delete a task, by uid (exact) or by summary. If more than one task
-        shares a summary, pass due and/or description_contains to
+        """Delete a task. Exactly one of uid (exact) or summary is required.
+        If more than one task shares a summary, pass due and/or description_contains to
         disambiguate. Also removes the completed occurrences that
         complete_task filed under a recurring task."""
         list_name = list_name or self.valves.DEFAULT_TASK_LIST
@@ -3249,7 +3261,7 @@ class Tools:
         __event_emitter__=None,
         __messages__: list = [],
     ) -> None:
-        """Edit an event, by uid (exact) or by summary. Only provided fields change. new_alarms: replaces all existing alarms."""
+        """Edit an event. Exactly one of uid (exact) or summary is required. Only provided fields change. new_alarms: replaces all existing alarms."""
         calendar_name = calendar_name or self.valves.DEFAULT_CALENDAR
         if not is_whitelisted(self.valves.CALENDAR_WHITELIST, calendar_name):
             raise Exception(f"{calendar_name!r} not in whitelist")
@@ -3419,7 +3431,11 @@ class Tools:
         __event_emitter__=None,
         __messages__: list = [],
     ) -> list[dict]:
-        """Retrieve events from a calendar (next 30 days by default)."""
+        """Retrieve events from a calendar (next 30 days by default).
+
+        :param include_uid: Include event uids in the results, so events
+        can be targeted by uid later.
+        """
         calendar_name = calendar_name or self.valves.DEFAULT_CALENDAR
         if not is_whitelisted(self.valves.CALENDAR_WHITELIST, calendar_name):
             raise Exception(f"{calendar_name!r} not in whitelist")

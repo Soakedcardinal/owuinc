@@ -115,6 +115,10 @@ timeout = 30
 type = htpasswd
 htpasswd_filename = {htpasswd_file}
 htpasswd_encryption = md5
+# Radicale sleeps `delay` seconds (plus jitter) after any 4xx, including the
+# 401s the auth tests provoke and the unauthenticated probe caldav's
+# principal() sends. Default is 1.0, which dominated the suite's runtime.
+delay = 0
 
 [storage]
 filesystem_folder = {radicale_storage_dir}/collection-root

@@ -1,3 +1,6 @@
 [submodule "third_party/open-webui"]
 	path = third_party/open-webui
 	url = https://github.com/open-webui/open-webui.git
+[submodule "third_party/open-webui-docs"]
+	path = third_party/open-webui-docs
+	url = https://github.com/open-webui/docs.git
