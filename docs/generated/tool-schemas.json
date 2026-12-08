@@ -1,0 +1,624 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "add_task",
+      "description": "Add a task. Use parent (a task's uid or summary) to make a subtask.\nrrule makes it recurring (e.g. 'FREQ=DAILY;COUNT=5').\nReturns {uid, summary} so the new task can be targeted by uid.",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "list_name": {
+            "type": "string"
+          },
+          "priority": {
+            "default": 0,
+            "type": "integer"
+          },
+          "description": {
+            "type": "string"
+          },
+          "categories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "url": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "due": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "rrule": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "append",
+      "description": "Append content to a file, creating it if missing. If the existing content does not end in a newline, one is inserted",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "calendar_events",
+      "description": "Retrieve events from a calendar (next 30 days by default).",
+      "parameters": {
+        "properties": {
+          "calendar_name": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "days": {
+            "default": 30,
+            "type": "integer"
+          },
+          "include_uid": {
+            "default": false,
+            "description": "Include event uids in the results, so events\ncan be targeted by uid later.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "calendars",
+      "description": "get available calendars",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cat",
+      "description": "Read a file.",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "offset": {
+            "description": "1-based line number to start reading from.",
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Maximum number of lines to return.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "complete_task",
+      "description": "Mark a task as completed. Exactly one of uid (exact) or summary is\nrequired. Completing one occurrence of a recurring task files that occurrence\nas a separate completed task (hidden from tasks() unless\ninclude_completed=True) and continues the series; the series' next\ndue is measured from the completion time (flexible deadline).\nentire_series=True ends the whole series.",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "due": {
+            "type": "string"
+          },
+          "description_contains": {
+            "type": "string"
+          },
+          "list_name": {
+            "type": "string"
+          },
+          "entire_series": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cp",
+      "description": "Copy a file or directory recursively.",
+      "parameters": {
+        "properties": {
+          "src": {
+            "type": "string"
+          },
+          "dst": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "src",
+          "dst"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "create_calendar_event",
+      "description": "Create an event. alarms are relative offsets e.g. ['0min', '15min', '1h', '3d', '2w']. Default: ['0min'].\nReturns {uid, summary} so the new event can be targeted by uid.",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "calendar_name": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "end": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "alarms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rrule": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "delete_calendar_event",
+      "description": "Delete an event, by uid (exact) or by summary.",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "on_date": {
+            "type": "string"
+          },
+          "description_contains": {
+            "type": "string"
+          },
+          "calendar_name": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "delete_task",
+      "description": "Delete a task. Exactly one of uid (exact) or summary is required.\nIf more than one task shares a summary, pass due and/or description_contains to\ndisambiguate. Also removes the completed occurrences that\ncomplete_task filed under a recurring task.",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "due": {
+            "type": "string"
+          },
+          "description_contains": {
+            "type": "string"
+          },
+          "list_name": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "edit",
+      "description": "Exact string replacement. Requires unique match unless replace_all=True.",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "old_string": {
+            "type": "string"
+          },
+          "new_string": {
+            "type": "string"
+          },
+          "replace_all": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "old_string",
+          "new_string"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "edit_calendar_event",
+      "description": "Edit an event. Exactly one of uid (exact) or summary is required. Only provided fields change. new_alarms: replaces all existing alarms.",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "on_date": {
+            "type": "string"
+          },
+          "description_contains": {
+            "type": "string"
+          },
+          "calendar_name": {
+            "type": "string"
+          },
+          "new_summary": {
+            "type": "string"
+          },
+          "new_start": {
+            "type": "string"
+          },
+          "new_end": {
+            "type": "string"
+          },
+          "new_description": {
+            "type": "string"
+          },
+          "new_location": {
+            "type": "string"
+          },
+          "new_alarms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "new_rrule": {
+            "type": "string"
+          },
+          "remove_rrule": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "edit_task",
+      "description": "Edit a task. Exactly one of uid (exact) or summary is required. Only\nprovided fields change. If more than one task shares a summary, pass\nits due date and/or description_contains (a substring of its\ndescription) to pick one. new_related_to: parent task's uid or summary\n(reparenting is cycle-safe).",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "due": {
+            "type": "string"
+          },
+          "description_contains": {
+            "type": "string"
+          },
+          "new_summary": {
+            "type": "string"
+          },
+          "list_name": {
+            "type": "string"
+          },
+          "new_priority": {
+            "type": "integer"
+          },
+          "new_location": {
+            "type": "string"
+          },
+          "new_description": {
+            "type": "string"
+          },
+          "new_url": {
+            "type": "string"
+          },
+          "new_categories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "new_related_to": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "find",
+      "description": "Find files by glob pattern, always recursive.",
+      "parameters": {
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "grep",
+      "description": "Search file contents with regex, recursively. binary files are skipped.",
+      "parameters": {
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "include": {
+            "description": "Glob filter on file names relative to path,\ne.g. '*.py' or '*.{md,txt}' (brace expansion supported).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ls",
+      "description": "List files and directories. detail=True adds size/type/modified.",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "detail": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "mkdir",
+      "description": "Create a directory, mkdir -p semantics.",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "mv",
+      "description": "Move or rename a file or directory (recursive for directories).",
+      "parameters": {
+        "properties": {
+          "src": {
+            "type": "string"
+          },
+          "dst": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "src",
+          "dst"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "rm",
+      "description": "Delete files or directories. Each path is attempted independently and reported per path.",
+      "parameters": {
+        "properties": {
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "stat",
+      "description": "Check a path: exists, isdir, size, modified, created.",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "task_lists",
+      "description": "get available task lists",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "tasks",
+      "description": "get tasks from a list. Completed tasks are hidden unless\ninclude_completed=True (this includes the filed occurrences of\ncompleted recurring tasks).",
+      "parameters": {
+        "properties": {
+          "list_name": {
+            "type": "string"
+          },
+          "include_uid": {
+            "default": false,
+            "description": "Include task uids in the results, so tasks can\nbe targeted by uid later.",
+            "type": "boolean"
+          },
+          "include_completed": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "write",
+      "description": "Write to a file, overwriting existing content.",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    }
+  }
+]
