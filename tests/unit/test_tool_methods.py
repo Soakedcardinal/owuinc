@@ -228,7 +228,7 @@ class TestGetRelPath:
 
 
 # ---------------------------------------------------------------------------
-# sandbox_prefix property
+# _sandbox_prefix (internal helper — never model-facing)
 # ---------------------------------------------------------------------------
 
 
@@ -236,7 +236,7 @@ class TestSandboxPrefix:
     def test_basic(self, valves):
         t = object.__new__(Tools)
         t.valves = valves
-        assert t.sandbox_prefix == "owuinc/"
+        assert t._sandbox_prefix == "owuinc/"
 
     def test_trailing_slash_stripped(self):
         from pydantic import BaseModel
@@ -247,7 +247,7 @@ class TestSandboxPrefix:
 
         t = object.__new__(Tools)
         t.valves = MockValves()
-        assert t.sandbox_prefix == "owuinc/"
+        assert t._sandbox_prefix == "owuinc/"
 
     def test_whitespace_stripped(self):
         from pydantic import BaseModel
@@ -258,7 +258,7 @@ class TestSandboxPrefix:
 
         t = object.__new__(Tools)
         t.valves = MockValves()
-        assert t.sandbox_prefix == "owuinc/"
+        assert t._sandbox_prefix == "owuinc/"
 
     def test_empty_sandbox_prefix(self):
         from pydantic import BaseModel
@@ -269,7 +269,7 @@ class TestSandboxPrefix:
 
         t = object.__new__(Tools)
         t.valves = MockValves()
-        assert t.sandbox_prefix == "/"
+        assert t._sandbox_prefix == "/"
 
     def test_dot_sandbox_prefix_is_root(self):
         from pydantic import BaseModel
@@ -280,7 +280,7 @@ class TestSandboxPrefix:
 
         t = object.__new__(Tools)
         t.valves = MockValves()
-        assert t.sandbox_prefix == "/"
+        assert t._sandbox_prefix == "/"
 
     def test_slash_sandbox_prefix_is_root(self):
         from pydantic import BaseModel
@@ -291,7 +291,7 @@ class TestSandboxPrefix:
 
         t = object.__new__(Tools)
         t.valves = MockValves()
-        assert t.sandbox_prefix == "/"
+        assert t._sandbox_prefix == "/"
 
 
 # ---------------------------------------------------------------------------

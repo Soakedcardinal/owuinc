@@ -1,7 +1,7 @@
 services:
   owui:
     # Pin a released tag in CI. Filter/outlet/API behavior differs between versions.
-    image: ${OWUI_IMAGE:-ghcr.io/open-webui/open-webui:v0.11.4}
+    image: ${OWUI_IMAGE:-ghcr.io/open-webui/open-webui:v0.14.0}
     ports: ["3000:8080"]
     extra_hosts: ["host.docker.internal:host-gateway"]   # lets the container reach the mock on the host
     environment:

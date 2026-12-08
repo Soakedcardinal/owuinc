@@ -8,3 +8,4 @@ uv.lock
 .coverage
 htmlcov
 docs/RELEASE.md
+docs/ext/
